@@ -1,4 +1,3 @@
-# CyberIntel
 
 CyberIntel scans the cybersecurity sources listed in the Google Sheet's `Links`
 tab for articles that explicitly report zero-day vulnerabilities affecting apps
