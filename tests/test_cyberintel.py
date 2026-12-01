@@ -315,6 +315,44 @@ class CollectorTests(unittest.TestCase):
         )
 
     @patch(
+        "cyberintel._post_json",
+        return_value={"message": {"content": '{"summary":"Local result"}'}},
+    )
+    def test_ollama_request_uses_local_json_chat_api(self, post_json):
+        result = app._ollama_analyze({"article_text": "Article body"}, "qwen3:8b")
+
+        self.assertEqual(result, {"summary": "Local result"})
+        args, kwargs = post_json.call_args
+        self.assertEqual(args[0], "http://localhost:11434/api/chat")
+        self.assertEqual(args[1]["model"], "qwen3:8b")
+        self.assertEqual(args[1]["format"], "json")
+        self.assertFalse(args[1]["stream"])
+        self.assertEqual(kwargs["timeout"], 300)
+
+    @patch("cyberintel._gemini_analyze")
+    @patch("cyberintel._groq_analyze")
+    @patch("cyberintel._ollama_analyze", return_value={"summary": "Local result"})
+    def test_ollama_provider_never_uses_hosted_ai(
+        self, ollama, groq, gemini
+    ):
+        with patch.dict(
+            os.environ,
+            {
+                "CYBERINTEL_AI_PROVIDER": "ollama",
+                "OLLAMA_MODEL": "qwen3:8b",
+                "GOOGLE_AI_STUDIO_API_KEY": "unused",
+                "GROQ_API_KEY": "unused",
+            },
+        ):
+            result, provider = app.analyze_article({"article_text": "Article body"})
+
+        self.assertEqual(result, {"summary": "Local result"})
+        self.assertEqual(provider, "Ollama")
+        ollama.assert_called_once_with({"article_text": "Article body"}, "qwen3:8b")
+        groq.assert_not_called()
+        gemini.assert_not_called()
+
+    @patch(
         "cyberintel.analyze_article",
         return_value=(
             {

@@ -1,4 +1,4 @@
-"""Monitor configured sources for zero-day CVEs affecting the spreadsheet app list."""
+"""Monitor configured sources for zero-day findings affecting spreadsheet apps."""
 
 import hashlib
 import json
@@ -26,8 +26,29 @@ CVE_HEADERS = [
     "Critical Email Sent",
 ]
 STATE_HEADERS = ["State key", "Article URL", "Checked at", "Result"]
+FOLLOWUP_HEADERS = [
+    "Follow-up key",
+    "Affected Software/Hardware",
+    "First found at",
+    "Initial article link",
+    "Headline",
+    "Severity",
+    "Status",
+    "Initial CVE",
+    "Latest update link",
+    "Last update found",
+    "Follow-up CVE",
+    "Critical Email Sent",
+    "Last content hash",
+]
+CVE_UNAVAILABLE = "CVE Unavailable"
 CVE_RE = cyberintel.CVE_RE
 ZERO_DAY_RE = re.compile(r"\b(?:zero|0)[\s-]?day\b", re.IGNORECASE)
+FOLLOWUP_UPDATE_RE = re.compile(
+    r"\b(?:CVE-\d{4}-\d+|patch(?:ed|es|ing)?|fix(?:ed|es|ing)?|"
+    r"update(?:d|s)?|advisory|assigned|remediat(?:ed|ion)|mitigat(?:ed|ion))\b",
+    re.IGNORECASE,
+)
 EMAIL_RE = re.compile(r"^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$", re.IGNORECASE)
 PACIFIC = ZoneInfo("America/Los_Angeles")
 SEVERITY_RANK = {
@@ -224,24 +245,30 @@ def _cve_products(record):
             version_value = str(version.get("version", "")).strip()
             if version_value and product:
                 products.append(f"{product} {version_value}")
-    descriptions = cna.get("descriptions", [])
-    products.extend(
-        str(description.get("value", "")).strip()
-        for description in descriptions
-        if description.get("value")
-    )
     return products
 
 
-def _asset_matches_for_cve(record, analysis, article_text, assets):
+def _asset_matches_for_cve(record, assets):
     products = _cve_products(record)
-    products.extend(cyberintel._string_list(analysis.get("affected_products")).split(";"))
-    product_matches = _match_assets(" ; ".join(products), assets)
-    if product_matches:
-        return product_matches
-    if products:
-        return []
-    return _match_assets(article_text, assets)
+    return _match_assets(" ; ".join(products), assets)
+
+
+def _sentence_containing(text, phrase):
+    phrase_start = text.casefold().find(phrase.casefold())
+    if phrase_start < 0:
+        return ""
+    phrase_end = phrase_start + len(phrase)
+    left = max(
+        (text.rfind(boundary, 0, phrase_start) for boundary in ".!?\n"),
+        default=-1,
+    )
+    right_candidates = [
+        position
+        for boundary in ".!?\n"
+        if (position := text.find(boundary, phrase_end)) >= 0
+    ]
+    right = min(right_candidates, default=len(text))
+    return text[left + 1 : right].strip()
 
 
 def _state_key(article, app_list_fingerprint):
@@ -268,6 +295,10 @@ def _set_feed_content_hash(article):
     article["content_hash"] = hashlib.sha256(
         content.encode("utf-8")
     ).hexdigest()[:16]
+
+
+def _article_page_hash(title, text):
+    return hashlib.sha256(f"{title}\n{text}".encode("utf-8")).hexdigest()[:16]
 
 
 def _resolve_sources(urls):
@@ -341,6 +372,156 @@ def _read_cve_rows(service, spreadsheet_id, cve_tab):
     return _read_tab_values(service, spreadsheet_id, cve_tab, "A2:H")
 
 
+def _read_followup_rows(service, spreadsheet_id, followup_tab):
+    _get_or_create_tab(service, spreadsheet_id, followup_tab)
+    _ensure_headers(service, spreadsheet_id, followup_tab, FOLLOWUP_HEADERS)
+    return _read_tab_values(service, spreadsheet_id, followup_tab, "A2:M")
+
+
+def _follow_up_key(link, assets):
+    asset_key = ";".join(sorted({str(asset).casefold() for asset in assets}))
+    return hashlib.sha256(f"{link.strip()}|{asset_key}".encode()).hexdigest()[:20]
+
+
+def _followup_record(row):
+    padded = list(row) + [""] * (len(FOLLOWUP_HEADERS) - len(row))
+    return {
+        "key": padded[0],
+        "assets": padded[1],
+        "found_at": padded[2],
+        "link": padded[3],
+        "headline": padded[4],
+        "severity": padded[5],
+        "status": padded[6],
+        "initial_cve": padded[7] or CVE_UNAVAILABLE,
+        "update_link": padded[8],
+        "updated_at": padded[9],
+        "followup_cve": padded[10],
+        "critical_email_sent": padded[11],
+        "content_hash": padded[12],
+    }
+
+
+def _pending_followups(rows):
+    return [
+        _followup_record(row)
+        for row in rows
+        if row
+        and len(row) > 6
+        and row[6].strip().casefold() != "cve found"
+    ]
+
+
+def _pending_for_link(pending, link):
+    return [record for record in pending if record["link"] == link]
+
+
+def _matching_pending_followups(pending, alert):
+    exact_key = alert["follow_up_key"]
+    exact = [record for record in pending if record["key"] == exact_key]
+    if exact:
+        return exact
+    alert_assets = {asset.casefold() for asset in alert["assets"]}
+    return [
+        record
+        for record in pending
+        if record["link"] == alert["link"]
+        and alert_assets.intersection(
+            asset.strip().casefold()
+            for asset in record["assets"].split(";")
+            if asset.strip()
+        )
+    ]
+
+
+def _upsert_followups(service, spreadsheet_id, followup_tab, existing, events):
+    by_key = {
+        str(row[0]): (index + 2, _followup_record(row))
+        for index, row in enumerate(existing)
+        if row and row[0]
+    }
+    new_rows = []
+    values = service.spreadsheets().values()
+    quoted = "'" + followup_tab.replace("'", "''") + "'"
+    for event in events:
+        key = event["follow_up_key"]
+        found_at = event["found_at"]
+        identifier = event["identifier"]
+        is_cve = bool(CVE_RE.fullmatch(identifier))
+        related = event.get("follow_up") is not None
+        is_update = related
+        status = (
+            "CVE found"
+            if is_cve and is_update
+            else "Update found - CVE unavailable"
+            if is_update
+            else "Pending CVE"
+        )
+        critical_sent = (
+            "Yes" if event["severity"].casefold() == "critical" else ""
+        )
+        existing_entry = by_key.get(key)
+        if existing_entry:
+            row_number, old = existing_entry
+            severity = event["severity"]
+            if SEVERITY_RANK.get(old["severity"].casefold(), 0) > SEVERITY_RANK.get(
+                severity.casefold(), 0
+            ):
+                severity = old["severity"]
+            values.update(
+                spreadsheetId=spreadsheet_id,
+                range=f"{quoted}!F{row_number}:M{row_number}",
+                valueInputOption="RAW",
+                body={
+                    "values": [[
+                        severity,
+                        status,
+                        old["initial_cve"] or CVE_UNAVAILABLE,
+                        event["link"],
+                        found_at,
+                        identifier if is_cve else old["followup_cve"],
+                        "Yes" if critical_sent == "Yes" else old["critical_email_sent"],
+                        event.get("content_hash", ""),
+                    ]]
+                },
+            ).execute()
+            by_key[key] = (
+                row_number,
+                {
+                    **old,
+                    "severity": severity,
+                    "status": status,
+                    "update_link": event["link"],
+                    "updated_at": found_at,
+                    "followup_cve": identifier if is_cve else old["followup_cve"],
+                    "critical_email_sent": critical_sent or old["critical_email_sent"],
+                    "content_hash": event.get("content_hash", ""),
+                },
+            )
+            continue
+
+        new_row = [
+            key,
+            "; ".join(sorted(set(event["assets"]), key=str.casefold)),
+            found_at,
+            event["link"],
+            event.get("headline", ""),
+            event["severity"],
+            status,
+            CVE_UNAVAILABLE,
+            event["link"] if is_update else "",
+            found_at if is_update else "",
+            identifier if is_cve and is_update else "",
+            critical_sent,
+            event.get("content_hash", ""),
+        ]
+        new_rows.append(new_row)
+        by_key[key] = (0, _followup_record(new_row))
+    return _append_rows(
+        service, spreadsheet_id, followup_tab, FOLLOWUP_HEADERS, new_rows
+    )
+
+
 def _cve_order(cve):
     match = CVE_RE.fullmatch(str(cve).upper())
     if not match:
@@ -381,6 +562,7 @@ def _new_alerts(existing, alerts):
                 and SEVERITY_RANK.get(current_severity, 0)
                 <= SEVERITY_RANK.get(previous_severity, 0)
                 and not (current_severity == "critical" and not critical_email_sent)
+                and not alert.get("follow_up")
             ):
                 continue
         current = unique_alerts.get(identifier)
@@ -467,21 +649,22 @@ def _append_alerts_in_order(service, spreadsheet_id, cve_tab, existing, alerts):
     return _append_rows(service, spreadsheet_id, cve_tab, CVE_HEADERS, rows)
 
 
-def _fetch_article_page(url):
+def _fetch_article_page(url, fallback_title=""):
     page_title, page_text = cyberintel.parse_article_html(cyberintel.fetch(url))
-    digest = hashlib.sha256(page_text.encode("utf-8")).hexdigest()[:16]
+    title = page_title or fallback_title
     return {
         "link": url,
-        "title": page_title,
+        "title": title,
         "published": "",
         "text": page_text,
-        "content_hash": digest,
+        "content_hash": _article_page_hash(title, page_text),
     }
 
 
-def _process_article(article, source_name, assets, cve_cache):
+def _process_article(article, source_name, assets, cve_cache, pending_followups=None):
     text = article["text"]
     title = article.get("title", "")
+    pending_followups = pending_followups or []
     analysis, provider = cyberintel.analyze_article(
         {
             "source": source_name,
@@ -503,13 +686,17 @@ def _process_article(article, source_name, assets, cve_cache):
         isinstance(zero_day_value, str)
         and zero_day_value.strip().casefold() == "true"
     )
-    if (
-        not zero_day_flag
-        or not zero_day_evidence
-        or not ZERO_DAY_RE.search(zero_day_evidence)
-        or zero_day_evidence.casefold() not in article_text.casefold()
-    ):
-        return [], provider, "not a confirmed zero-day"
+    confirmed_zero_day = (
+        zero_day_flag
+        and bool(zero_day_evidence)
+        and bool(ZERO_DAY_RE.search(zero_day_evidence))
+        and zero_day_evidence.casefold() in article_text.casefold()
+    )
+    zero_day_context = (
+        _sentence_containing(article_text, zero_day_evidence)
+        if confirmed_zero_day
+        else ""
+    )
 
     analyzed_products = cyberintel._string_list(analysis.get("affected_products"))
     evidence = " ".join(
@@ -520,18 +707,29 @@ def _process_article(article, source_name, assets, cve_cache):
             analyzed_products,
         )
     )
+    is_follow_up = bool(pending_followups)
     cves = sorted(
         set(
             CVE_RE.findall(
-                " ".join(
-                    (
-                        text.upper(),
-                        cyberintel._string_list(analysis.get("cves")).upper(),
-                    )
-                )
+                (article_text if is_follow_up else zero_day_context).upper()
             )
         ),
         key=_cve_order,
+    )
+    has_update_signal = bool(FOLLOWUP_UPDATE_RE.search(article_text))
+    if not confirmed_zero_day and not (
+        is_follow_up and (cves or has_update_signal)
+    ):
+        return [], provider, "not a confirmed zero-day"
+
+    pending_assets = sorted(
+        {
+            asset.strip()
+            for record in pending_followups
+            for asset in str(record.get("assets", "")).split(";")
+            if asset.strip()
+        },
+        key=str.casefold,
     )
     alerts = []
     failed_lookup = False
@@ -546,6 +744,7 @@ def _process_article(article, source_name, assets, cve_cache):
     }:
         severity = "Unknown"
     for cve in cves:
+        lookup_failed = False
         if cve not in cve_cache:
             try:
                 cve_cache[cve] = json.loads(
@@ -554,11 +753,17 @@ def _process_article(article, source_name, assets, cve_cache):
             except Exception as error:
                 LOG.error("CVE lookup %s failed: %s", cve, error)
                 cve_cache[cve] = None
-                failed_lookup = True
+                lookup_failed = True
         record = cve_cache[cve]
         if record is None:
-            continue
-        matched_assets = _asset_matches_for_cve(record, analysis, evidence, assets)
+            if not (is_follow_up and pending_assets):
+                failed_lookup = failed_lookup or lookup_failed
+                continue
+            matched_assets = pending_assets
+        else:
+            matched_assets = _asset_matches_for_cve(record, assets)
+        if not matched_assets and is_follow_up:
+            matched_assets = pending_assets
         if matched_assets:
             alerts.append(
                 {
@@ -567,12 +772,41 @@ def _process_article(article, source_name, assets, cve_cache):
                     "link": article["link"],
                     "found_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "severity": severity,
+                    "headline": title,
+                    "follow_up_key": _follow_up_key(article["link"], matched_assets),
+                    "content_hash": article.get("content_hash", ""),
                 }
             )
 
     if failed_lookup:
         raise RuntimeError("One or more CVE lookups failed; article will be retried")
-    status = "matched zero-day CVE" if alerts else "no tracked asset match"
+    if not cves and (confirmed_zero_day or is_follow_up and has_update_signal):
+        matched_assets = _match_assets(
+            evidence if is_follow_up else zero_day_context, assets
+        )
+        if not matched_assets and is_follow_up:
+            matched_assets = pending_assets
+        if matched_assets:
+            alerts.append(
+                {
+                    "identifier": CVE_UNAVAILABLE,
+                    "assets": matched_assets,
+                    "link": article["link"],
+                    "found_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "severity": severity,
+                    "headline": title,
+                    "follow_up_key": _follow_up_key(article["link"], matched_assets),
+                    "content_hash": article.get("content_hash", ""),
+                }
+            )
+    if any(CVE_RE.fullmatch(alert["identifier"]) for alert in alerts):
+        status = "matched follow-up CVE" if is_follow_up else "matched zero-day CVE"
+    elif alerts and is_follow_up:
+        status = "follow-up update; CVE unavailable"
+    elif alerts:
+        status = "zero-day CVE unavailable"
+    else:
+        status = "no tracked asset match"
     return alerts, provider, status
 
 
@@ -635,6 +869,13 @@ def _send_critical_alerts(service, spreadsheet_id, alerts, emails_tab):
             f"Affected Software/Hardware: {affected}\n"
             f"Link: {alert['link']}\n"
         )
+        follow_up = alert.get("follow_up")
+        if follow_up:
+            body += (
+                "\nFollow-up for a previously reported CVE-unavailable finding:\n"
+                f"Original finding: {follow_up.get('headline') or affected}\n"
+                f"Original link: {follow_up.get('link')}\n"
+            )
         _send_messages(recipients, subject, body)
     return len(critical_alerts)
 
@@ -655,6 +896,7 @@ def run_daily_report(
     cve_tab="CVEs",
     emails_tab="Emails",
     now=None,
+    followup_tab="FollowUps",
 ):
     service = cyberintel._sheet_service(credentials_path)
     recipients = _read_email_addresses(service, spreadsheet_id, emails_tab)
@@ -662,10 +904,11 @@ def run_daily_report(
     if local_now.tzinfo is None:
         local_now = local_now.replace(tzinfo=PACIFIC)
     yesterday = local_now.astimezone(PACIFIC).date() - timedelta(days=1)
-    rows = _read_tab_values(service, spreadsheet_id, cve_tab, "A2:H")
-    findings = []
+    cve_rows = _read_tab_values(service, spreadsheet_id, cve_tab, "A2:H")
+    followup_rows = _read_followup_rows(service, spreadsheet_id, followup_tab)
+    findings = {}
     seen_cves = set()
-    for row in rows:
+    for row in cve_rows:
         if len(row) < 7 or row[6].strip().casefold() != "yes":
             continue
         if _date_found_in_pacific(row[3] if len(row) > 3 else "") != yesterday:
@@ -673,23 +916,72 @@ def run_daily_report(
         cve = row[1].strip() if len(row) > 1 else ""
         if not CVE_RE.fullmatch(cve) or cve.upper() in seen_cves:
             continue
-        seen_cves.add(cve.upper())
+        key = cve.upper()
+        seen_cves.add(key)
         affected = row[2].strip() if len(row) > 2 else "Unknown"
         link = row[4].strip() if len(row) > 4 else ""
-        findings.append((cve, affected or "Unknown", link, row[5] if len(row) > 5 else "Unknown"))
+        findings[key] = {
+            "cve": cve,
+            "affected": affected or "Unknown",
+            "link": link,
+            "severity": row[5] if len(row) > 5 else "Unknown",
+            "follow_up": "",
+        }
 
-    findings.sort(key=lambda finding: _cve_order(finding[0]))
-    subject = f"Report for {yesterday.strftime('%m/%d/%y')}"
-    if findings:
-        sections = []
-        for cve, affected, link, severity in findings:
-            sections.append(
-                f"Vulnerability discovered affecting {affected}\n"
-                f"CVE: {cve}\n"
-                f"Affected Software/Hardware: {affected}\n"
-                f"Severity: {severity}\n"
-                f"Link: {link}"
+    for row in followup_rows:
+        followup = _followup_record(row)
+        first_found = _date_found_in_pacific(followup["found_at"])
+        updated = _date_found_in_pacific(followup["updated_at"])
+        if first_found != yesterday and updated != yesterday:
+            continue
+        related_cve = followup["followup_cve"].strip().upper()
+        followup_note = ""
+        if followup["status"] == "CVE found" and related_cve:
+            followup_note = (
+                f"Follow-up CVE found: {related_cve}\n"
+                f"Follow-up link: {followup['update_link']}"
             )
+        elif followup["status"] == "Update found - CVE unavailable":
+            followup_note = (
+                "Follow-up update found; CVE remains unavailable.\n"
+                f"Follow-up link: {followup['update_link']}"
+            )
+        else:
+            followup_note = "Follow-up status: Pending CVE"
+
+        if related_cve and related_cve in findings:
+            findings[related_cve]["follow_up"] = followup_note
+            continue
+
+        findings[f"followup:{followup['key']}"] = {
+            "cve": related_cve or followup["initial_cve"] or CVE_UNAVAILABLE,
+            "affected": followup["assets"] or "Unknown",
+            "link": followup["update_link"] or followup["link"],
+            "severity": followup["severity"] or "Unknown",
+            "follow_up": followup_note,
+        }
+
+    ordered_findings = sorted(
+        findings.values(),
+        key=lambda finding: (
+            _cve_order(finding["cve"]),
+            finding["affected"].casefold(),
+        ),
+    )
+    subject = f"Report for {yesterday.strftime('%m/%d/%y')}"
+    if ordered_findings:
+        sections = []
+        for finding in ordered_findings:
+            section = (
+                f"Vulnerability discovered affecting {finding['affected']}\n"
+                f"CVE: {finding['cve']}\n"
+                f"Affected Software/Hardware: {finding['affected']}\n"
+                f"Severity: {finding['severity']}\n"
+                f"Link: {finding['link']}"
+            )
+            if finding["follow_up"]:
+                section += f"\n{finding['follow_up']}"
+            sections.append(section)
         body = "\n\n".join(sections)
     else:
         body = f"No tracked zero-day vulnerabilities were found on {yesterday:%m/%d/%y}."
@@ -698,9 +990,9 @@ def run_daily_report(
         "Daily report for %s sent to %d recipient(s) with %d finding(s)",
         yesterday,
         len(recipients),
-        len(findings),
+        len(ordered_findings),
     )
-    return len(findings)
+    return len(ordered_findings)
 
 
 def run_monitor(
@@ -713,6 +1005,7 @@ def run_monitor(
     emails_tab="Emails",
     max_articles=5,
     max_ai_articles=5,
+    followup_tab="FollowUps",
 ):
     if max_articles < 1:
         raise ValueError("max_articles must be greater than zero")
@@ -733,6 +1026,10 @@ def run_monitor(
 
     seen_state = _read_seen_state(service, spreadsheet_id, state_tab)
     existing_cves = _read_cve_rows(service, spreadsheet_id, cve_tab)
+    existing_followups = _read_followup_rows(
+        service, spreadsheet_id, followup_tab
+    )
+    pending = _pending_followups(existing_followups)
     cve_cache = {}
     alerts = []
     state_rows = []
@@ -740,6 +1037,56 @@ def run_monitor(
     processed = 0
     ai_attempts = 0
     checked_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    checked_followup_links = set()
+
+    def process_candidate(article, source_name, key, pending_matches):
+        nonlocal ai_attempts, processed, failures
+        if key in seen_state:
+            return
+        has_zero_day = _article_has_zero_day_signal(article)
+        if not has_zero_day and not pending_matches:
+            state_rows.append([key, article["link"], checked_at, "no zero-day signal"])
+            seen_state.add(key)
+            return
+        if (
+            pending_matches
+            and not has_zero_day
+            and not FOLLOWUP_UPDATE_RE.search(
+                f"{article.get('title', '')} {article.get('text', '')}"
+            )
+        ):
+            state_rows.append(
+                [key, article["link"], checked_at, "no follow-up update signal"]
+            )
+            seen_state.add(key)
+            return
+        try:
+            ai_attempts += 1
+            found, provider, status = _process_article(
+                article, source_name, assets, cve_cache, pending_matches
+            )
+            alerts.extend(found)
+            state_rows.append([key, article["link"], checked_at, status])
+            seen_state.add(key)
+            if any(
+                alert["identifier"] == CVE_UNAVAILABLE for alert in found
+            ):
+                content_key = _state_key(article, app_list_fingerprint)
+                if content_key not in seen_state:
+                    state_rows.append(
+                        [
+                            content_key,
+                            article["link"],
+                            checked_at,
+                            "follow-up content snapshot",
+                        ]
+                    )
+                    seen_state.add(content_key)
+            processed += 1
+            LOG.info("Processed %s with %s: %s", article["link"], provider, status)
+        except Exception as error:
+            LOG.error("Article analysis %s failed: %s", article["link"], error)
+            failures += 1
 
     for source in feeds:
         try:
@@ -759,8 +1106,9 @@ def run_monitor(
                 )
                 break
             _set_feed_content_hash(article)
-            key = _state_key(article, app_list_fingerprint)
-            if key in seen_state:
+            feed_key = _state_key(article, app_list_fingerprint)
+            pending_matches = _pending_for_link(pending, article["link"])
+            if feed_key in seen_state and not pending_matches:
                 continue
             try:
                 page_title, page_text = cyberintel.parse_article_html(
@@ -770,30 +1118,20 @@ def run_monitor(
                 article["text"] = " ".join(
                     part for part in (page_text, article.get("text", "")) if part
                 )[: cyberintel.MAX_ARTICLE_TEXT]
+                article["content_hash"] = _article_page_hash(
+                    article["title"], page_text
+                )
+                if pending_matches:
+                    checked_followup_links.add(article["link"])
             except Exception as error:
                 LOG.warning("Article page %s failed; using its feed entry: %s", article["link"], error)
-            if not _article_has_zero_day_signal(article):
-                state_rows.append([key, article["link"], checked_at, "no zero-day signal"])
-                seen_state.add(key)
-                continue
-            try:
-                ai_attempts += 1
-                found, provider, status = _process_article(
-                    article, source["name"], assets, cve_cache
-                )
-                alerts.extend(found)
-                state_rows.append([key, article["link"], checked_at, status])
-                seen_state.add(key)
-                processed += 1
-                LOG.info(
-                    "Processed %s with %s: %s",
-                    article["link"],
-                    provider,
-                    status,
-                )
-            except Exception as error:
-                LOG.error("Article analysis %s failed: %s", article["link"], error)
-                failures += 1
+                _set_feed_content_hash(article)
+            key = (
+                _state_key(article, app_list_fingerprint)
+                if pending_matches
+                else feed_key
+            )
+            process_candidate(article, source["name"], key, pending_matches)
         if ai_attempts >= max_ai_articles:
             break
 
@@ -807,35 +1145,92 @@ def run_monitor(
             failures += 1
             continue
         key = _state_key(article, app_list_fingerprint)
-        if key in seen_state:
-            continue
-        if not _article_has_zero_day_signal(article):
-            state_rows.append([key, article["link"], checked_at, "no zero-day signal"])
-            seen_state.add(key)
-            continue
-        try:
-            ai_attempts += 1
-            found, provider, status = _process_article(
-                article, source["name"], assets, cve_cache
-            )
-            alerts.extend(found)
-            state_rows.append([key, article["link"], checked_at, status])
-            seen_state.add(key)
-            processed += 1
-            LOG.info("Processed %s with %s: %s", article["link"], provider, status)
-        except Exception as error:
-            LOG.error("Article analysis %s failed: %s", article["link"], error)
-            failures += 1
+        pending_matches = _pending_for_link(pending, article["link"])
+        if pending_matches:
+            checked_followup_links.add(article["link"])
+        process_candidate(article, source["name"], key, pending_matches)
 
-    new_alerts = _new_alerts(existing_cves, alerts)
-    _send_critical_alerts(service, spreadsheet_id, new_alerts, emails_tab)
-    _append_alerts_in_order(service, spreadsheet_id, cve_tab, existing_cves, new_alerts)
+    pending_links = {
+        record["link"]: record
+        for record in pending
+        if record["link"]
+    }
+    checked_links = set()
+    for link, record in pending_links.items():
+        if (
+            link in checked_links
+            or link in checked_followup_links
+            or ai_attempts >= max_ai_articles
+        ):
+            continue
+        checked_links.add(link)
+        try:
+            article = _fetch_article_page(link, record["headline"])
+        except Exception as error:
+            LOG.error("Follow-up article %s failed: %s", link, error)
+            failures += 1
+            continue
+        key = _state_key(article, app_list_fingerprint)
+        pending_matches = _pending_for_link(pending, link)
+        process_candidate(article, _host(link), key, pending_matches)
+
+    new_cve_alerts = []
+    no_cve_alerts = []
+    followup_events = []
+    for alert in alerts:
+        if alert["identifier"] == CVE_UNAVAILABLE:
+            related_records = _matching_pending_followups(pending, alert)
+            if related_records:
+                alert["follow_up"] = related_records[0]
+                followup_events.extend(
+                    {
+                        **alert,
+                        "follow_up_key": related["key"],
+                        "follow_up": related,
+                    }
+                    for related in related_records
+                )
+            else:
+                followup_events.append(alert)
+            no_cve_alerts.append(alert)
+            continue
+        related_records = _matching_pending_followups(pending, alert)
+        if related_records:
+            alert["follow_up"] = related_records[0]
+            followup_events.extend(
+                {
+                    **alert,
+                    "follow_up_key": related["key"],
+                    "follow_up": related,
+                }
+                for related in related_records
+            )
+        new_cve_alerts.append(alert)
+
+    new_alerts = _new_alerts(existing_cves, new_cve_alerts)
+    critical_alerts = new_alerts + [
+        alert
+        for alert in no_cve_alerts
+        if alert["severity"].casefold() == "critical"
+    ]
+    _send_critical_alerts(service, spreadsheet_id, critical_alerts, emails_tab)
+    _append_alerts_in_order(
+        service, spreadsheet_id, cve_tab, existing_cves, new_alerts
+    )
+    _upsert_followups(
+        service,
+        spreadsheet_id,
+        followup_tab,
+        existing_followups,
+        followup_events,
+    )
     _append_rows(service, spreadsheet_id, state_tab, STATE_HEADERS, state_rows)
     LOG.info(
-        "Zero-day scan complete: %d new article(s) analyzed, %d tracked CVE(s) found, "
-        "%d article(s) failed",
+        "Zero-day scan complete: %d new article(s) analyzed, %d tracked CVE(s) and "
+        "%d CVE-unavailable finding(s), %d article(s) failed",
         processed,
         len(new_alerts),
+        len(no_cve_alerts),
         failures,
     )
     return failures

@@ -218,7 +218,7 @@ def parse_article_html(data):
     return title, text[:MAX_ARTICLE_TEXT]
 
 
-def _post_json(url, body, headers):
+def _post_json(url, body, headers, timeout=45):
     encoded_body = json.dumps(body).encode("utf-8")
     for attempt in range(3):
         request = urllib.request.Request(
@@ -228,7 +228,7 @@ def _post_json(url, body, headers):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=45) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 data = response.read(MAX_RESPONSE + 1)
                 if len(data) > MAX_RESPONSE:
                     raise RuntimeError("AI provider response exceeds 5 MiB limit")
@@ -329,6 +329,30 @@ def _groq_analyze(article, api_key, model):
         raise RuntimeError("Groq returned an invalid analysis") from None
 
 
+def _ollama_analyze(article, model):
+    response = _post_json(
+        "http://localhost:11434/api/chat",
+        {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": AI_PROMPT},
+                {"role": "user", "content": json.dumps(article)},
+            ],
+            "format": "json",
+            "stream": False,
+            "think": False,
+            "options": {"temperature": 0.2},
+        },
+        {},
+        timeout=300,
+    )
+    try:
+        content = response["message"]["content"]
+        return json.loads(content)
+    except (KeyError, TypeError, json.JSONDecodeError):
+        raise RuntimeError("Ollama returned an invalid analysis") from None
+
+
 def _string_list(value):
     if isinstance(value, str):
         return value.strip()
@@ -338,10 +362,22 @@ def _string_list(value):
 
 
 def analyze_article(article, google_key=None, groq_key=None):
+    selected_provider = os.getenv("CYBERINTEL_AI_PROVIDER", "auto").strip().casefold()
+    if selected_provider == "ollama":
+        model = os.getenv("OLLAMA_MODEL", "qwen3:8b")
+        result = _ollama_analyze(article, model)
+        if not isinstance(result, dict):
+            raise RuntimeError("Ollama returned an invalid analysis")
+        return result, "Ollama"
+    if selected_provider not in ("auto", "gemini", "groq"):
+        raise ValueError(
+            "CYBERINTEL_AI_PROVIDER must be ollama, gemini, groq, or auto"
+        )
+
     google_key = google_key or os.getenv("GOOGLE_AI_STUDIO_API_KEY") or os.getenv("GEMINI_API_KEY")
     groq_key = groq_key or os.getenv("GROQ_API_KEY")
     providers = []
-    if google_key:
+    if selected_provider in ("auto", "gemini") and google_key:
         providers.append(
             (
                 "Google AI Studio",
@@ -350,7 +386,7 @@ def analyze_article(article, google_key=None, groq_key=None):
                 ),
             )
         )
-    if groq_key:
+    if selected_provider in ("auto", "groq") and groq_key:
         providers.append(
             (
                 "Groq",
@@ -362,6 +398,10 @@ def analyze_article(article, google_key=None, groq_key=None):
             )
         )
     if not providers:
+        if selected_provider == "gemini":
+            raise ValueError("Set GOOGLE_AI_STUDIO_API_KEY (or GEMINI_API_KEY)")
+        if selected_provider == "groq":
+            raise ValueError("Set GROQ_API_KEY")
         raise ValueError(
             "Set GOOGLE_AI_STUDIO_API_KEY (or GEMINI_API_KEY) and/or GROQ_API_KEY"
         )
@@ -425,12 +465,8 @@ def collect_articles(sources, max_articles=20, fetch_article_pages=True):
                 ):
                     severity = "Unknown"
                 cves = "; ".join(
-                    sorted(set(CVE_RE.findall(_string_list(analysis.get("cves")).upper())))
+                    sorted(set(CVE_RE.findall(content.upper())))
                 )
-                if not cves:
-                    cves = "; ".join(
-                        sorted(set(CVE_RE.findall(content.upper())))
-                    )
                 rows.append(
                     [
                         article["link"],
@@ -657,6 +693,7 @@ def main(argv=None):
                 links_tab=os.getenv("CYBERINTEL_LINKS_TAB", "Links"),
                 cve_tab=os.getenv("CYBERINTEL_VULNERABILITIES_TAB", "CVEs"),
                 state_tab=os.getenv("CYBERINTEL_SCAN_STATE_TAB", "ScanState"),
+                followup_tab=os.getenv("CYBERINTEL_FOLLOWUPS_TAB", "FollowUps"),
                 app_list_tab=os.getenv("CYBERINTEL_APP_LIST_TAB", "App List"),
                 emails_tab=os.getenv("CYBERINTEL_EMAILS_TAB", "Emails"),
                 max_articles=args.max_articles,
@@ -678,6 +715,7 @@ def main(argv=None):
                 args.credentials,
                 cve_tab=os.getenv("CYBERINTEL_VULNERABILITIES_TAB", "CVEs"),
                 emails_tab=os.getenv("CYBERINTEL_EMAILS_TAB", "Emails"),
+                followup_tab=os.getenv("CYBERINTEL_FOLLOWUPS_TAB", "FollowUps"),
             )
             return 0
         with Path(args.sources).open(encoding="utf-8") as file:
